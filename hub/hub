@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# Runs on the hub, the always-on machine between your laptop and your compute.
+# The hub keeps one shared SSH connection per target, and sends results back to the laptop.
+set -euo pipefail
+
+config_dir=${COMPUTE_GATEWAY_CONFIG:-"$HOME/.config/compute-gateway"}
+state_dir=${COMPUTE_GATEWAY_STATE:-"$HOME/.local/state/compute-gateway"}
+targets_file="$config_dir/targets"
+client_file="$config_dir/client"
+pending_file="$state_dir/pending"
+# Every target connection shares one socket per host, whatever the user's SSH config says.
+control=(-o "ControlPath=$HOME/.ssh/control/%C")
+# BatchMode makes every command fail fast instead of waiting at a password prompt.
+batch_ssh=(ssh "${control[@]}" -o BatchMode=yes -o ControlMaster=no)
+
+usage() {
+  cat <<'EOF'
+Usage: hub COMMAND [ARGUMENTS]
+
+  targets                          list targets and whether each connection is open
+  login TARGET                     open the shared connection (you answer any password or MFA prompt)
+  status TARGET                    exit 0 when the shared connection is open
+  close TARGET                     close the shared connection
+  run TARGET [COMMAND...]          run a command on TARGET; with no command, read a script from stdin
+  send TARGET LOCAL_DIR REMOTE_DIR copy a directory's contents to TARGET (merges, never deletes)
+  fetch TARGET REMOTE_DIR LOCAL_DIR copy a directory's contents from TARGET
+  deliver LOCAL_DIR SUBPATH        copy results to the laptop under its results root, then verify
+  deliver --retry                  retry deliveries queued while the laptop was offline
+  pending                          list queued deliveries
+EOF
+}
+
+die() {
+  echo "hub: $*" >&2
+  exit "${code:-1}"
+}
+
+# Paths reach remote shells, so keep them to a safe character set.
+check_path() {
+  [[ "$1" == /* && "$1" != *..* && "$1" != *[^A-Za-z0-9_./-]* && "$1" != / ]] ||
+    die "path must be absolute and use only letters, digits, '_', '.', '-' and '/': $1"
+}
+
+alias_for() {
+  [[ -f "$targets_file" ]] || die "no targets configured in $targets_file"
+  local name alias
+  while read -r name alias _; do
+    [[ -z "$name" || "$name" == \#* ]] && continue
+    if [[ "$name" == "$1" ]]; then
+      echo "${alias:-$name}"
+      return
+    fi
+  done < "$targets_file"
+  die "unknown target '$1'. Configured targets: $(target_names | tr '\n' ' ')"
+}
+
+target_names() {
+  [[ -f "$targets_file" ]] || return 0
+  grep -v -E '^\s*(#|$)' "$targets_file" | awk '{print $1}'
+}
+
+is_open() {
+  ssh "${control[@]}" -O check "$1" >/dev/null 2>&1
+}
+
+require_open() {
+  local alias
+  alias=$(alias_for "$1")
+  is_open "$alias" || code=3 die "no open connection to $1. On the hub, run: hub login $1"
+  echo "$alias"
+}
+
+client_setting() {
+  [[ -f "$client_file" ]] || die "no laptop configured in $client_file (see install.py hub --client)"
+  local key value
+  while IFS='=' read -r key value; do
+    [[ "$key" == "$1" ]] && { echo "$value"; return; }
+  done < "$client_file"
+  die "$1 missing from $client_file"
+}
+
+# One line per file, "path size", sorted. Runs the same way on Linux and macOS.
+listing='find . -type f -print | LC_ALL=C sort | while IFS= read -r f; do printf "%s %s\n" "$f" "$(wc -c < "$f" | tr -d " ")"; done'
+
+deliver_one() {
+  local source=$1 subpath=$2 dest root target
+  dest=$(client_setting DEST)
+  root=$(client_setting ROOT)
+  check_path "$root"
+  target="$root/$subpath"
+  local client_ssh=(ssh -o BatchMode=yes -o ConnectTimeout=10)
+  "${client_ssh[@]}" "$dest" "mkdir -p -- '$target'" || return 1
+  rsync -rt --partial -e "${client_ssh[*]}" -- "$source/" "$dest:$target/" || return 1
+  # Every file on the hub must exist on the laptop with the same size.
+  local here there missing
+  here=$(cd "$source" && bash -c "$listing")
+  there=$("${client_ssh[@]}" "$dest" "cd '$target' && $listing") || return 1
+  missing=$(comm -23 <(echo "$here") <(echo "$there"))
+  if [[ -n "$missing" ]]; then
+    echo "size check failed for:" >&2
+    echo "$missing" >&2
+    return 1
+  fi
+  echo "delivered $(echo "$here" | grep -c .) files to $dest:$target"
+}
+
+deliver() {
+  if [[ "${1:-}" == --retry ]]; then
+    [[ -s "$pending_file" ]] || { echo "nothing pending"; return; }
+    local keep="" source subpath when
+    while IFS=$'\t' read -r source subpath when; do
+      deliver_one "$source" "$subpath" || keep+="$source"$'\t'"$subpath"$'\t'"$when"$'\n'
+    done < "$pending_file"
+    printf '%s' "$keep" > "$pending_file"
+    [[ -z "$keep" ]] || code=75 die "some deliveries are still pending; see: hub pending"
+    return
+  fi
+  [[ $# -eq 2 ]] || { usage >&2; exit 2; }
+  local source=$1 subpath=$2
+  check_path "$source"
+  [[ -d "$source" ]] || die "not a directory: $source"
+  [[ "$subpath" != /* && "$subpath" != *..* && "$subpath" != *[^A-Za-z0-9_./-]* ]] ||
+    die "SUBPATH must be relative, like klone/project/run-3"
+  if ! deliver_one "$source" "$subpath"; then
+    # The laptop is asleep or offline. Keep the hub copy and queue the delivery.
+    mkdir -p "$state_dir"
+    printf '%s\t%s\t%s\n' "$source" "$subpath" "$(date '+%F %T')" >> "$pending_file"
+    code=75 die "laptop unreachable; results stay in $source and the delivery is queued (hub deliver --retry)"
+  fi
+}
+
+[[ $# -ge 1 ]] || { usage >&2; exit 2; }
+command=$1
+shift
+case "$command" in
+  targets)
+    while read -r name; do
+      alias=$(alias_for "$name")
+      if is_open "$alias"; then state=open; else state=closed; fi
+      printf '%-14s %-28s %s\n' "$name" "$alias" "$state"
+    done < <(target_names)
+    ;;
+  login)
+    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    alias=$(alias_for "$1")
+    is_open "$alias" && { echo "$1 is already open"; exit 0; }
+    # -M starts the shared master, -N runs nothing, -f backgrounds it after you authenticate.
+    mkdir -p -m 700 "$HOME/.ssh/control"
+    ssh "${control[@]}" -o ControlMaster=yes -o ControlPersist=yes -o ServerAliveInterval=30 -MNf "$alias"
+    is_open "$alias" && echo "$1 is open"
+    ;;
+  status)
+    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    is_open "$(alias_for "$1")"
+    ;;
+  close)
+    [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+    ssh "${control[@]}" -O exit "$(alias_for "$1")"
+    ;;
+  run)
+    [[ $# -ge 1 ]] || { usage >&2; exit 2; }
+    alias=$(require_open "$1")
+    shift
+    if [[ $# -eq 0 ]]; then
+      exec "${batch_ssh[@]}" -T "$alias" 'bash -l -s'
+    fi
+    exec "${batch_ssh[@]}" "$alias" "$@"
+    ;;
+  send|fetch)
+    [[ $# -eq 3 ]] || { usage >&2; exit 2; }
+    alias=$(require_open "$1")
+    check_path "$2"
+    check_path "$3"
+    rsync_cmd=(rsync -rlt --partial --safe-links -e "${batch_ssh[*]}")
+    if [[ "$command" == send ]]; then
+      [[ -d "$2" ]] || die "not a directory: $2"
+      "${batch_ssh[@]}" "$alias" "mkdir -p -- '$3'"
+      exec "${rsync_cmd[@]}" -- "$2/" "$alias:$3/"
+    fi
+    mkdir -p -- "$3"
+    exec "${rsync_cmd[@]}" -- "$alias:$2/" "$3/"
+    ;;
+  deliver)
+    deliver "$@"
+    ;;
+  pending)
+    if [[ -s "$pending_file" ]]; then cat "$pending_file"; else echo "nothing pending"; fi
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
